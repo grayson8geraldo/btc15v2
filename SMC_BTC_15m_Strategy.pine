@@ -1,0 +1,466 @@
+//@version=5
+strategy("SMC BTC 15m Scalper v2", overlay=true,
+     initial_capital=100, default_qty_type=strategy.percent_of_equity, default_qty_value=95,
+     commission_type=strategy.commission.percent, commission_value=0.04,
+     slippage=1, pyramiding=0, calc_on_every_tick=false,
+     max_bars_back=500, currency=currency.USD)
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+// --- Market Structure ---
+grp_ms = "Market Structure"
+msLength      = input.int(20, "Swing Pivot Length", minval=5, maxval=50, group=grp_ms)
+msBosConf     = input.int(2, "BOS Confirmation Candles", minval=1, maxval=5, group=grp_ms)
+
+// --- Order Blocks ---
+grp_ob = "Order Blocks"
+obLookback    = input.int(20, "OB Lookback", minval=5, maxval=50, group=grp_ob)
+obMitigated   = input.bool(true, "Require OB Mitigation", group=grp_ob)
+obMaxAge      = input.int(100, "OB Max Age (bars)", minval=20, maxval=300, group=grp_ob)
+
+// --- Fair Value Gaps ---
+grp_fvg = "Fair Value Gaps"
+fvgMinSize    = input.float(0.15, "FVG Min Size (%)", minval=0.05, maxval=1.0, step=0.05, group=grp_fvg)
+fvgMaxAge     = input.int(50, "FVG Max Age (bars)", minval=10, maxval=200, group=grp_fvg)
+
+// --- Liquidity ---
+grp_liq = "Liquidity"
+liqSwingLen   = input.int(30, "Liquidity Swing Length", minval=10, maxval=100, group=grp_liq)
+liqSweepATR   = input.float(0.3, "Sweep Min ATR Multiple", minval=0.1, maxval=1.0, step=0.1, group=grp_liq)
+
+// --- Session Filter ---
+grp_sess = "Session Filter"
+useSessionFilter = input.bool(true, "Enable Session Filter", group=grp_sess)
+sessLondonStart  = input.int(7, "London Start (UTC)", minval=0, maxval=23, group=grp_sess)
+sessLondonEnd    = input.int(16, "London End (UTC)", minval=0, maxval=23, group=grp_sess)
+sessNYStart      = input.int(12, "NY Start (UTC)", minval=0, maxval=23, group=grp_sess)
+sessNYEnd        = input.int(21, "NY End (UTC)", minval=0, maxval=23, group=grp_sess)
+
+// --- Risk Management ---
+grp_risk = "Risk Management"
+riskPct       = input.float(2.0, "Risk Per Trade (%)", minval=0.5, maxval=10.0, step=0.5, group=grp_risk)
+slATRMult     = input.float(1.5, "SL ATR Multiplier", minval=0.5, maxval=4.0, step=0.1, group=grp_risk)
+tp1Ratio      = input.float(1.5, "TP1 R:R Ratio", minval=1.0, maxval=5.0, step=0.5, group=grp_risk)
+tp2Ratio      = input.float(3.0, "TP2 R:R Ratio", minval=2.0, maxval=8.0, step=0.5, group=grp_risk)
+tp1Pct        = input.float(50, "TP1 Close (%)", minval=10, maxval=90, step=10, group=grp_risk)
+useTrailStop  = input.bool(true, "Trail Stop After TP1", group=grp_risk)
+trailATRMult  = input.float(1.0, "Trail ATR Multiplier", minval=0.3, maxval=3.0, step=0.1, group=grp_risk)
+maxDailyLoss  = input.float(6.0, "Max Daily Loss (%)", minval=1.0, maxval=20.0, step=1.0, group=grp_risk)
+maxDailyTrades= input.int(6, "Max Daily Trades", minval=1, maxval=20, group=grp_risk)
+
+// --- Filters ---
+grp_filt = "Confluence Filters"
+useEMA        = input.bool(true, "Use EMA Trend Filter", group=grp_filt)
+emaFast       = input.int(21, "EMA Fast", minval=5, maxval=50, group=grp_filt)
+emaSlow       = input.int(50, "EMA Slow", minval=20, maxval=200, group=grp_filt)
+useRSIFilter  = input.bool(true, "Use RSI Divergence", group=grp_filt)
+rsiLen        = input.int(14, "RSI Length", minval=5, maxval=30, group=grp_filt)
+useVolFilter  = input.bool(true, "Use Volume Filter", group=grp_filt)
+volMult       = input.float(1.2, "Volume Spike Multiplier", minval=1.0, maxval=3.0, step=0.1, group=grp_filt)
+minConfluence = input.int(3, "Min Confluence Score", minval=1, maxval=5, group=grp_filt)
+
+// --- Visual ---
+grp_vis = "Visual"
+showOB        = input.bool(true, "Show Order Blocks", group=grp_vis)
+showFVG       = input.bool(true, "Show FVGs", group=grp_vis)
+showMS        = input.bool(true, "Show Market Structure", group=grp_vis)
+showDash      = input.bool(true, "Show Dashboard", group=grp_vis)
+
+// ============================================================================
+// CALCULATIONS
+// ============================================================================
+
+// --- ATR ---
+atr = ta.atr(14)
+
+// --- EMAs ---
+emaF = ta.ema(close, emaFast)
+emaS = ta.ema(close, emaSlow)
+bullTrend = emaF > emaS
+bearTrend = emaF < emaS
+
+// --- RSI ---
+rsi = ta.rsi(close, rsiLen)
+
+// --- Volume ---
+volSMA = ta.sma(volume, 20)
+volSpike = volume > volSMA * volMult
+
+// --- Session ---
+hourUTC = hour(time, "UTC")
+inLondon = hourUTC >= sessLondonStart and hourUTC < sessLondonEnd
+inNY = hourUTC >= sessNYStart and hourUTC < sessNYEnd
+inSession = not useSessionFilter or inLondon or inNY
+
+// ============================================================================
+// MARKET STRUCTURE (BOS / CHoCH)
+// ============================================================================
+
+// Swing detection
+swingHigh = ta.pivothigh(high, msLength, msLength)
+swingLow  = ta.pivotlow(low, msLength, msLength)
+
+var float lastSwingHigh = na
+var float lastSwingLow  = na
+var int   lastSwingHighBar = na
+var int   lastSwingLowBar  = na
+var int   msDirection = 0  // 1 = bullish, -1 = bearish
+
+// Track swing points
+if not na(swingHigh)
+    lastSwingHigh := swingHigh
+    lastSwingHighBar := bar_index - msLength
+
+if not na(swingLow)
+    lastSwingLow := swingLow
+    lastSwingLowBar := bar_index - msLength
+
+// BOS Detection
+bosUp = false
+bosDn = false
+chochUp = false
+chochDn = false
+
+if not na(lastSwingHigh) and close > lastSwingHigh and close[1] <= lastSwingHigh
+    if msDirection == 1
+        bosUp := true    // Continuation BOS
+    else
+        chochUp := true  // Change of Character
+    msDirection := 1
+
+if not na(lastSwingLow) and close < lastSwingLow and close[1] >= lastSwingLow
+    if msDirection == -1
+        bosDn := true    // Continuation BOS
+    else
+        chochDn := true  // Change of Character
+    msDirection := -1
+
+// ============================================================================
+// ORDER BLOCKS
+// ============================================================================
+
+// Bullish OB: last bearish candle before impulsive bullish move
+// Bearish OB: last bullish candle before impulsive bearish move
+
+var float bullOBTop = na
+var float bullOBBot = na
+var int   bullOBBar = na
+var bool  bullOBActive = false
+
+var float bearOBTop = na
+var float bearOBBot = na
+var int   bearOBBar = na
+var bool  bearOBActive = false
+
+// Detect impulsive moves (candle body > 1.5x ATR)
+impulseBull = (close - open) > atr * 1.0 and close > open
+impulseBear = (open - close) > atr * 1.0 and close < open
+
+// Find the last opposite candle before impulse
+if impulseBull
+    for i = 1 to obLookback
+        if close[i] < open[i]  // bearish candle
+            bullOBTop := math.max(open[i], close[i])
+            bullOBBot := math.min(open[i], close[i])
+            bullOBBar := bar_index - i
+            bullOBActive := true
+            break
+
+if impulseBear
+    for i = 1 to obLookback
+        if close[i] > open[i]  // bullish candle
+            bearOBTop := math.max(open[i], close[i])
+            bearOBBot := math.min(open[i], close[i])
+            bearOBBar := bar_index - i
+            bearOBActive := true
+            break
+
+// Check OB age / mitigation
+if bullOBActive and (bar_index - bullOBBar > obMaxAge or low < bullOBBot)
+    bullOBActive := false
+
+if bearOBActive and (bar_index - bearOBBar > obMaxAge or high > bearOBTop)
+    bearOBActive := false
+
+// Price in OB zone
+priceInBullOB = bullOBActive and low <= bullOBTop and close >= bullOBBot
+priceInBearOB = bearOBActive and high >= bearOBBot and close <= bearOBTop
+
+// ============================================================================
+// FAIR VALUE GAPS
+// ============================================================================
+
+var float bullFVGTop = na
+var float bullFVGBot = na
+var int   bullFVGBar = na
+var bool  bullFVGActive = false
+
+var float bearFVGTop = na
+var float bearFVGBot = na
+var int   bearFVGBar = na
+var bool  bearFVGActive = false
+
+// Bullish FVG: gap between candle[2].high and candle[0].low
+bullFVGCond = low > high[2] and ((low - high[2]) / close * 100) >= fvgMinSize
+bearFVGCond = high < low[2] and ((low[2] - high) / close * 100) >= fvgMinSize
+
+if bullFVGCond
+    bullFVGTop := low
+    bullFVGBot := high[2]
+    bullFVGBar := bar_index
+    bullFVGActive := true
+
+if bearFVGCond
+    bearFVGTop := low[2]
+    bearFVGBot := high
+    bearFVGBar := bar_index
+    bearFVGActive := true
+
+// FVG mitigation / age
+if bullFVGActive and (bar_index - bullFVGBar > fvgMaxAge or low < bullFVGBot)
+    bullFVGActive := false
+
+if bearFVGActive and (bar_index - bearFVGBar > fvgMaxAge or high > bearFVGTop)
+    bearFVGActive := false
+
+// Price touching FVG
+priceInBullFVG = bullFVGActive and low <= bullFVGTop and close >= bullFVGBot
+priceInBearFVG = bearFVGActive and high >= bearFVGBot and close <= bearFVGTop
+
+// ============================================================================
+// LIQUIDITY SWEEPS
+// ============================================================================
+
+// Track recent swing highs/lows for liquidity pools
+var float liqHighLevel = na
+var float liqLowLevel  = na
+
+liqSwingH = ta.pivothigh(high, liqSwingLen, liqSwingLen)
+liqSwingL = ta.pivotlow(low, liqSwingLen, liqSwingLen)
+
+if not na(liqSwingH)
+    liqHighLevel := liqSwingH
+if not na(liqSwingL)
+    liqLowLevel := liqSwingL
+
+// Sweep: price takes out liquidity then reverses
+sweepHigh = not na(liqHighLevel) and high > liqHighLevel and close < liqHighLevel and (high - liqHighLevel) > atr * liqSweepATR
+sweepLow  = not na(liqLowLevel) and low < liqLowLevel and close > liqLowLevel and (liqLowLevel - low) > atr * liqSweepATR
+
+// ============================================================================
+// RSI DIVERGENCE
+// ============================================================================
+
+// Bullish divergence: price makes lower low but RSI makes higher low
+rsiHL = rsi > ta.valuewhen(not na(swingLow), rsi[msLength], 1) and not na(swingLow)
+priceLowerLow = not na(swingLow) and swingLow < nz(ta.valuewhen(not na(swingLow), swingLow, 1))
+bullDiv = useRSIFilter ? (rsiHL and priceLowerLow) : false
+
+// Bearish divergence: price makes higher high but RSI makes lower high
+rsiLH = rsi < ta.valuewhen(not na(swingHigh), rsi[msLength], 1) and not na(swingHigh)
+priceHigherHigh = not na(swingHigh) and swingHigh > nz(ta.valuewhen(not na(swingHigh), swingHigh, 1))
+bearDiv = useRSIFilter ? (rsiLH and priceHigherHigh) : false
+
+// ============================================================================
+// CONFLUENCE SCORING
+// ============================================================================
+
+// Long confluence
+longScore = 0
+longScore += (bosUp or chochUp) ? 2 : 0           // Market structure shift
+longScore += priceInBullOB ? 1 : 0                 // In bullish OB
+longScore += priceInBullFVG ? 1 : 0                // In bullish FVG
+longScore += sweepLow ? 2 : 0                      // Liquidity sweep
+longScore += (useEMA and bullTrend) ? 1 : 0        // EMA trend alignment
+longScore += (useVolFilter and volSpike) ? 1 : 0   // Volume confirmation
+longScore += bullDiv ? 1 : 0                        // RSI divergence
+longScore += (rsi < 40) ? 1 : 0                     // RSI oversold area
+
+// Short confluence
+shortScore = 0
+shortScore += (bosDn or chochDn) ? 2 : 0
+shortScore += priceInBearOB ? 1 : 0
+shortScore += priceInBearFVG ? 1 : 0
+shortScore += sweepHigh ? 2 : 0
+shortScore += (useEMA and bearTrend) ? 1 : 0
+shortScore += (useVolFilter and volSpike) ? 1 : 0
+shortScore += bearDiv ? 1 : 0
+shortScore += (rsi > 60) ? 1 : 0
+
+// ============================================================================
+// DAILY RISK MANAGEMENT
+// ============================================================================
+
+var int   dailyTrades = 0
+var float dailyPnL = 0.0
+var int   lastDay = 0
+
+currentDay = dayofweek
+if currentDay != lastDay
+    dailyTrades := 0
+    dailyPnL := 0.0
+    lastDay := currentDay
+
+dailyLossOK = dailyPnL > -(maxDailyLoss / 100 * strategy.equity)
+dailyTradesOK = dailyTrades < maxDailyTrades
+
+// ============================================================================
+// ENTRY CONDITIONS
+// ============================================================================
+
+longCondition = longScore >= minConfluence and inSession and dailyLossOK and dailyTradesOK and strategy.position_size == 0
+shortCondition = shortScore >= minConfluence and inSession and dailyLossOK and dailyTradesOK and strategy.position_size == 0
+
+// Calculate position size and stops
+longSL = close - atr * slATRMult
+shortSL = close + atr * slATRMult
+longSLDist = close - longSL
+shortSLDist = shortSL - close
+
+longTP1 = close + longSLDist * tp1Ratio
+longTP2 = close + longSLDist * tp2Ratio
+shortTP1 = close - shortSLDist * tp1Ratio
+shortTP2 = close - shortSLDist * tp2Ratio
+
+// ============================================================================
+// ENTRIES
+// ============================================================================
+
+if longCondition
+    strategy.entry("Long", strategy.long)
+    strategy.exit("Long TP1", "Long", qty_percent=tp1Pct, limit=longTP1, stop=longSL)
+    strategy.exit("Long TP2", "Long", limit=longTP2, stop=longSL)
+    dailyTrades += 1
+
+if shortCondition
+    strategy.entry("Short", strategy.short)
+    strategy.exit("Short TP1", "Short", qty_percent=tp1Pct, limit=shortTP1, stop=shortSL)
+    strategy.exit("Short TP2", "Short", limit=shortTP2, stop=shortSL)
+    dailyTrades += 1
+
+// ============================================================================
+// TRAILING STOP AFTER TP1
+// ============================================================================
+
+var bool tp1Hit = false
+var float trailLevel = na
+
+if strategy.position_size > 0 and strategy.position_size < strategy.position_size[1] and strategy.position_size[1] > 0
+    tp1Hit := true
+    trailLevel := close - atr * trailATRMult
+
+if strategy.position_size < 0 and math.abs(strategy.position_size) < math.abs(strategy.position_size[1]) and strategy.position_size[1] < 0
+    tp1Hit := true
+    trailLevel := close + atr * trailATRMult
+
+if tp1Hit and useTrailStop
+    if strategy.position_size > 0
+        trailLevel := math.max(nz(trailLevel), close - atr * trailATRMult)
+        if low <= trailLevel
+            strategy.close("Long", comment="Trail")
+    if strategy.position_size < 0
+        trailLevel := math.min(nz(trailLevel), close + atr * trailATRMult)
+        if high >= trailLevel
+            strategy.close("Short", comment="Trail")
+
+if strategy.position_size == 0
+    tp1Hit := false
+    trailLevel := na
+
+// Track daily PnL
+if strategy.closedtrades > 0
+    lastTradePnL = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if strategy.closedtrades > strategy.closedtrades[1]
+        dailyPnL += lastTradePnL
+
+// ============================================================================
+// VISUALS
+// ============================================================================
+
+// Market Structure labels
+plotshape(showMS and bosUp, "BOS Up", shape.triangleup, location.belowbar, color.new(color.green, 0), size=size.small)
+plotshape(showMS and bosDn, "BOS Down", shape.triangledown, location.abovebar, color.new(color.red, 0), size=size.small)
+plotshape(showMS and chochUp, "CHoCH Up", shape.diamond, location.belowbar, color.new(color.lime, 0), size=size.small)
+plotshape(showMS and chochDn, "CHoCH Down", shape.diamond, location.abovebar, color.new(color.orange, 0), size=size.small)
+
+// EMAs
+plot(useEMA ? emaF : na, "EMA Fast", color.new(color.blue, 50), 1)
+plot(useEMA ? emaS : na, "EMA Slow", color.new(color.orange, 50), 1)
+
+// Liquidity sweeps
+plotshape(sweepLow, "Sweep Low", shape.cross, location.belowbar, color.new(color.aqua, 0), size=size.small)
+plotshape(sweepHigh, "Sweep High", shape.cross, location.abovebar, color.new(color.purple, 0), size=size.small)
+
+// Entry signals
+plotshape(longCondition, "Long Signal", shape.labelup, location.belowbar, color.new(#00C853, 0), size=size.normal, text="L")
+plotshape(shortCondition, "Short Signal", shape.labeldown, location.abovebar, color.new(#FF1744, 0), size=size.normal, text="S")
+
+// Order Block zones
+var box bullOBBox = na
+var box bearOBBox = na
+
+if showOB and priceInBullOB and longCondition
+    bullOBBox := box.new(bullOBBar, bullOBTop, bar_index, bullOBBot, bgcolor=color.new(color.green, 85), border_color=color.new(color.green, 60))
+
+if showOB and priceInBearOB and shortCondition
+    bearOBBox := box.new(bearOBBar, bearOBTop, bar_index, bearOBBot, bgcolor=color.new(color.red, 85), border_color=color.new(color.red, 60))
+
+// FVG zones
+var box bullFVGBox = na
+var box bearFVGBox = na
+
+if showFVG and priceInBullFVG and longCondition
+    bullFVGBox := box.new(bullFVGBar, bullFVGTop, bar_index, bullFVGBot, bgcolor=color.new(color.blue, 85), border_color=color.new(color.blue, 60))
+
+if showFVG and priceInBearFVG and shortCondition
+    bearFVGBox := box.new(bearFVGBar, bearFVGTop, bar_index, bearFVGBot, bgcolor=color.new(color.purple, 85), border_color=color.new(color.purple, 60))
+
+// ============================================================================
+// DASHBOARD
+// ============================================================================
+
+if showDash
+    var table dash = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 80), border_width=1)
+
+    table.cell(dash, 0, 0, "SMC BTC 15m", text_color=color.white, text_size=size.normal)
+    table.cell(dash, 1, 0, "", text_color=color.white)
+
+    table.cell(dash, 0, 1, "Trend", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 1, msDirection == 1 ? "BULLISH" : "BEARISH", text_color=msDirection == 1 ? color.green : color.red, text_size=size.small)
+
+    table.cell(dash, 0, 2, "Long Score", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 2, str.tostring(longScore), text_color=longScore >= minConfluence ? color.green : color.gray, text_size=size.small)
+
+    table.cell(dash, 0, 3, "Short Score", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 3, str.tostring(shortScore), text_color=shortScore >= minConfluence ? color.red : color.gray, text_size=size.small)
+
+    table.cell(dash, 0, 4, "Session", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 4, inSession ? "ACTIVE" : "CLOSED", text_color=inSession ? color.green : color.red, text_size=size.small)
+
+    table.cell(dash, 0, 5, "ATR", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 5, str.tostring(atr, "#.##"), text_color=color.white, text_size=size.small)
+
+    table.cell(dash, 0, 6, "Daily Trades", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 6, str.tostring(dailyTrades) + "/" + str.tostring(maxDailyTrades), text_color=dailyTradesOK ? color.white : color.red, text_size=size.small)
+
+    table.cell(dash, 0, 7, "RSI", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 7, str.tostring(rsi, "#.#"), text_color=rsi > 70 ? color.red : rsi < 30 ? color.green : color.white, text_size=size.small)
+
+    table.cell(dash, 0, 8, "Bull OB", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 8, bullOBActive ? "ACTIVE" : "---", text_color=bullOBActive ? color.green : color.gray, text_size=size.small)
+
+    table.cell(dash, 0, 9, "Bear OB", text_color=color.gray, text_size=size.small)
+    table.cell(dash, 1, 9, bearOBActive ? "ACTIVE" : "---", text_color=bearOBActive ? color.red : color.gray, text_size=size.small)
+
+// ============================================================================
+// ALERTS
+// ============================================================================
+
+alertcondition(longCondition, "SMC Long Entry", "SMC BTC 15m: Long signal detected. Score: {{plot_0}}")
+alertcondition(shortCondition, "SMC Short Entry", "SMC BTC 15m: Short signal detected. Score: {{plot_0}}")
+alertcondition(bosUp or chochUp, "Bullish Structure Break", "SMC BTC 15m: Bullish market structure break")
+alertcondition(bosDn or chochDn, "Bearish Structure Break", "SMC BTC 15m: Bearish market structure break")
+alertcondition(sweepLow, "Liquidity Sweep Low", "SMC BTC 15m: Sell-side liquidity swept")
+alertcondition(sweepHigh, "Liquidity Sweep High", "SMC BTC 15m: Buy-side liquidity swept")
